@@ -470,6 +470,13 @@ function renderTokens(view, env) {
           })
         : [ui.text("No exit history yet.", { size: 12, color: tc(ui, "weak") })];
 
+    const limitEvents = t && Array.isArray(t.limitEvents) ? t.limitEvents : [];
+    const limitLines = limitEvents.length
+        ? limitEvents.slice(-8).reverse().map((e, i) =>
+              ui.text(fmt.limitEventLine(e), { key: `inf-tk-limit-${i}`, size: 12, color: e.recoveredAt ? tc(ui, "weak") : tc(ui, "warning"), wrap: true }),
+          )
+        : [ui.text("No limit events recorded yet.", { size: 12, color: tc(ui, "weak") })];
+
     const summary = t
         ? [
               ui.row({ w: "full", gap: 8, wrap: true, align: "center" }, [

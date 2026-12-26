@@ -590,6 +590,9 @@ async fn status(state: &State) -> Value {
         "stopped": eng::is_stopped(),
         "stopGeneration": eng::stop_generation(),
         "instanceId": instance_id(),
+        // The server plugin requires this marker to recognise its own sidecar. A legacy
+        // sidecar answers HTTP 200 without bearer auth and must be retired and replaced.
+        "controlProtocol": 2,
     })
 }
 

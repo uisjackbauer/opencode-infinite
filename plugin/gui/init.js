@@ -103,6 +103,10 @@ module.exports = plugin.defineWindow((ctx) => {
         hostLookNote: "",
         hostLookOk: true,
         hostLookLoaded: false,
+        wallOpacity: 0,
+        wallImage: null,
+        wallMessage: "",
+        wallPicking: false,
         actionMessage: "",
         actionOk: true,
         lockHolder: "",
@@ -156,7 +160,7 @@ module.exports = plugin.defineWindow((ctx) => {
                 if (state.disposed) return;
                 if (!res || !res.ok) throw new Error((res && res.message) || "Rune look file was not written");
                 state.hostLookPath = res.path || state.hostLookPath;
-                state.hostLookNote = "Saved. Close and reopen OpenCode Rune to apply.";
+                state.hostLookNote = "Saved to the Infinite look file.";
                 state.hostLookOk = true;
                 changed.Fire();
             })
@@ -326,6 +330,154 @@ module.exports = plugin.defineWindow((ctx) => {
         changed.Fire();
     };
 
+    const wallpaperValue = Store.Value("infinite.wallpaper.opacity", 0);
+    const WALL_MAX_OPACITY = 60;
+    let wallpaperRequest = 0;
+    let wallpaperLoadingPath = "";
+    state.wallOpacity = Math.min(WALL_MAX_OPACITY, Math.max(0, Math.round(Number(wallpaperValue.Get()) || 0)));
+    state.wallImage = null;
+    state.wallMessage = "";
+    require("./wallpaper").wallpaperSlot(ctx, ui, () => {
+        changed.Version();
+        const image = state.wallImage;
+        const look = currentLook();
+        if (!state.wallOpacity || !image || image.path !== look.bgPath) return null;
+        return {
+            src: image.src,
+            fit: look.bgFit === "fit" ? "contain" : "cover",
+            opacity: state.wallOpacity / 100,
+        };
+    });
+
+    actions.wallOpacity = (value) => {
+        const next = Math.max(0, Math.min(WALL_MAX_OPACITY, Math.round(Number(value) || 0)));
+        if (next === state.wallOpacity) return;
+        state.wallOpacity = next;
+        wallpaperValue.Set(next);
+        if (next <= 0) {
+            wallpaperRequest += 1;
+            state.wallMessage = currentLook().bgPath ? "Wallpaper hidden. Drag the slider to show it." : "Wallpaper off.";
+        } else if (state.wallImage && state.wallImage.path === currentLook().bgPath) {
+            state.wallImage.opacity = next / 100;
+            state.wallMessage = "Image loaded";
+        } else {
+            void actions.previewWall();
+        }
+        changed.Fire();
+    };
+
+    actions.previewWall = async () => {
+        const path = currentLook().bgPath;
+        if (!path || state.wallOpacity <= 0) {
+            if (state.wallImage) state.wallImage = null;
+            state.wallMessage = path ? "Wallpaper hidden. Drag the slider to show it." : "Wallpaper off.";
+            changed.Fire();
+            return;
+        }
+        if (state.wallImage && state.wallImage.path === path) {
+            state.wallImage.opacity = state.wallOpacity / 100;
+            state.wallMessage = "Image loaded";
+            changed.Fire();
+            return;
+        }
+        if (wallpaperLoadingPath === path) {
+            changed.Fire();
+            return;
+        }
+        const id = ++wallpaperRequest;
+        wallpaperLoadingPath = path;
+        state.wallMessage = "Loading image…";
+        changed.Fire();
+        try {
+            await hostLookQueue;
+            if (state.disposed || id !== wallpaperRequest) return;
+            if (currentLook().bgPath !== path) return;
+            const data = await api.wallpaperData();
+            if (state.disposed || id !== wallpaperRequest || currentLook().bgPath !== path) return;
+            if (!data || !data.ok || data.path !== path || !data.dataUrl) {
+                throw new Error(data?.message || "Check the saved path and sidecar.");
+            }
+            state.wallImage = { path, src: data.dataUrl, opacity: state.wallOpacity / 100 };
+            state.wallMessage = "Image loaded";
+        } catch (error) {
+            if (state.disposed || id !== wallpaperRequest) return;
+            state.wallImage = null;
+            state.wallMessage = `Preview failed: ${hostLookError(error)}`;
+        } finally {
+            if (wallpaperLoadingPath === path) wallpaperLoadingPath = "";
+        }
+        changed.Fire();
+    };
+
+    actions.saveWallpaper = (raw) => {
+        const bgPath = lookMod.normalizeBgPath(raw);
+        if (raw && (!bgPath || !/\.(png|jpe?g)$/i.test(bgPath))) {
+            const message = "Choose a PNG or JPEG image.";
+            state.wallMessage = message;
+            toast(message, "error");
+            changed.Fire();
+            return;
+        }
+        if (!bgPath) {
+            wallpaperRequest += 1;
+            state.wallImage = null;
+            state.wallOpacity = 0;
+            wallpaperValue.Set(0);
+            state.wallMessage = "Wallpaper cleared.";
+            actions.toggleLook({ bgPath: "" });
+            changed.Fire();
+            return;
+        }
+        const patch = { bgPath };
+        if (currentLook().bgFit !== "fit") patch.bgFit = "fit";
+        actions.toggleLook(patch);
+        if (state.wallOpacity <= 0) {
+            state.wallOpacity = 20;
+            wallpaperValue.Set(20);
+        }
+        void actions.previewWall();
+        changed.Fire();
+    };
+
+    actions.chooseWallpaper = async () => {
+        if (state.disposed || state.wallPicking) return;
+        if (!Workspace || typeof Workspace.PickFileAsync !== "function") {
+            const message = "This OpenCode build has no native file picker. Update OpenCode to choose a wallpaper.";
+            state.wallMessage = message;
+            toast(message, "error");
+            changed.Fire();
+            return;
+        }
+        state.wallPicking = true;
+        state.wallMessage = "Opening image picker…";
+        changed.Fire();
+        let picked = null;
+        try {
+            picked = await Workspace.PickFileAsync({
+                title: "Choose wallpaper image",
+                extensions: ["png", "jpg", "jpeg"],
+            });
+        } catch (error) {
+            if (state.disposed) return;
+            state.wallPicking = false;
+            const message = `Could not open the image picker: ${hostLookError(error)}`;
+            state.wallMessage = message;
+            toast(message, "error");
+            changed.Fire();
+            return;
+        }
+        if (state.disposed) return;
+        state.wallPicking = false;
+        const list = Array.isArray(picked) ? picked : picked ? [picked] : [];
+        const chosen = typeof list[0] === "string" ? list[0].trim() : "";
+        if (!chosen) {
+            state.wallMessage = currentLook().bgPath ? "Image selection cancelled." : "No image selected.";
+            changed.Fire();
+            return;
+        }
+        actions.saveWallpaper(chosen);
+    };
+
     actions.loadHostLook = async () => {
         if (state.disposed || hostLookLoading) return;
         hostLookLoading = true;
@@ -353,6 +505,7 @@ module.exports = plugin.defineWindow((ctx) => {
             changed.Fire();
             return;
         }
+        const initialRead = !state.hostLookLoaded;
         state.hostLookLoaded = true;
         state.hostLookPath = res.path || state.hostLookPath;
         state.hostLookNote = "";
@@ -365,6 +518,9 @@ module.exports = plugin.defineWindow((ctx) => {
             }
         } else {
             queueHostLook(currentLook());
+        }
+        if (initialRead && state.wallOpacity > 0 && currentLook().bgPath) {
+            void actions.previewWall();
         }
         changed.Fire();
     };
@@ -418,9 +574,17 @@ module.exports = plugin.defineWindow((ctx) => {
             lookValue.Set(next);
             syncEditorsFromState();
             queueHostLook(next);
-            state.lookNote = "Look imported. Close and reopen OpenCode Rune to apply.";
+            state.wallImage = null;
+            if (!next.bgPath) {
+                state.wallOpacity = 0;
+                wallpaperValue.Set(0);
+                state.wallMessage = "";
+            } else if (state.wallOpacity > 0) {
+                void actions.previewWall();
+            }
+            state.lookNote = "Imported locally. Check host save status.";
             state.lookNoteOk = true;
-            toast("Look imported. Restart OpenCode Rune to apply.");
+            toast("Look imported.");
         } catch (error) {
             state.lookNote = `Import failed: ${String(error && error.message ? error.message : error)}`;
             state.lookNoteOk = false;
@@ -430,6 +594,11 @@ module.exports = plugin.defineWindow((ctx) => {
     };
 
     actions.resetLook = () => {
+        wallpaperRequest += 1;
+        state.wallImage = null;
+        state.wallOpacity = 0;
+        wallpaperValue.Set(0);
+        state.wallMessage = "";
         lookValue.Set({ ...lookMod.DEFAULT_LOOK });
         syncEditorsFromState();
         queueHostLook(lookMod.DEFAULT_LOOK);
@@ -1092,7 +1261,8 @@ module.exports = plugin.defineWindow((ctx) => {
 
     function version() {
         const th = state.theme ? `${state.theme.id || ""}:${state.theme.scheme || ""}` : "";
-        return `${changed.Version()}:${state.pollCount}:${state.settingsTab}:${state.busy ? 1 : 0}:${th}`;
+        const wall = `${state.wallOpacity}:${state.wallImage ? state.wallImage.path : ""}:${state.wallMessage}:${state.wallPicking ? 1 : 0}`;
+        return `${changed.Version()}:${state.pollCount}:${state.settingsTab}:${state.busy ? 1 : 0}:${th}:${wall}`;
     }
 
     function ink(look) {

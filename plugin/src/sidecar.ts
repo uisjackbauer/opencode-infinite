@@ -1,20 +1,28 @@
-import { spawn, type ChildProcess } from "node:child_process"
+import { execFileSync, spawn, type ChildProcess } from "node:child_process"
 import { existsSync } from "node:fs"
+import { connect } from "node:net"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { controlHeaders } from "./control"
 
-const CONTROL = "http://127.0.0.1:18130"
+const CONTROL_HOST = "127.0.0.1"
+const CONTROL_PORT = 18130
+const CONTROL = `http://${CONTROL_HOST}:${CONTROL_PORT}`
+const CONTROL_PROTOCOL = 2
 
 // The sidecar writes `control.token` before it binds the port, so a live sidecar always has one.
 // A missing file means the sidecar is not up yet; the empty header makes that request fail fast
 // instead of throwing out of the watchdog.
-function auth(): Record<string, string> {
+function tryAuth(): Record<string, string> | null {
   try {
     return controlHeaders()
   } catch {
-    return {}
+    return null
   }
+}
+
+function auth(): Record<string, string> {
+  return tryAuth() ?? {}
 }
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -172,12 +180,31 @@ export class Sidecar {
     return this.starting
   }
 
+  private async adopt(): Promise<void> {
+    if (this.stopped) return
+    await this.applyEnv().catch((error) => console.warn("[infinite] initial proxy env sync failed", error))
+  }
+
   private async startOnce(): Promise<void> {
     if (this.stopped) return
     if (await this.healthy()) {
-      if (this.stopped) return
-      await this.applyEnv().catch((error) => console.warn("[infinite] initial proxy env sync failed", error))
+      await this.adopt()
       return
+    }
+    // A sidecar from an older build may still own the loopback port: it answers HTTP but has
+    // no control token or protocol marker, so `healthy()` rejects it. Give a genuinely starting
+    // instance a short grace period, then retire the stale process before spawning ours.
+    if (await portListening(CONTROL_HOST, CONTROL_PORT)) {
+      const graceEnd = Date.now() + 1_500
+      while (!this.stopped && Date.now() < graceEnd) {
+        await sleep(150)
+        if (await this.healthy()) {
+          await this.adopt()
+          return
+        }
+      }
+      if (this.stopped) return
+      await retireConflictingSidecar()
     }
     if (this.stopped) return
     const binary = candidatePaths().find((p) => existsSync(p))
@@ -222,7 +249,7 @@ export class Sidecar {
           killSpawned()
           return
         }
-        await this.applyEnv().catch((error) => console.warn("[infinite] initial proxy env sync failed", error))
+        await this.adopt()
         return
       }
       if (this.stopped) {
@@ -257,12 +284,18 @@ export class Sidecar {
   }
 
   async healthy(): Promise<boolean> {
+    const headers = tryAuth()
+    // An HTTP 200 from a legacy unauthenticated sidecar is not ours: without a readable token
+    // and the protocol marker, the GUI's RPC token lookup would fail on every poll.
+    if (!headers) return false
     try {
       const res = await fetch(`${CONTROL}/status`, {
-        headers: auth(),
+        headers,
         signal: AbortSignal.timeout(1000),
       })
-      return res.ok
+      if (!res.ok) return false
+      const body = (await res.json().catch(() => null)) as { ok?: unknown; controlProtocol?: unknown } | null
+      return !!body && body.ok === true && body.controlProtocol === CONTROL_PROTOCOL
     } catch {
       return false
     }
@@ -587,6 +620,132 @@ export class Sidecar {
       this.child = null
     }
   }
+}
+
+function portListening(host: string, port: number, timeoutMs = 400): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = connect({ host, port })
+    let settled = false
+    const finish = (open: boolean) => {
+      if (settled) return
+      settled = true
+      socket.destroy()
+      resolve(open)
+    }
+    socket.setTimeout(timeoutMs, () => finish(false))
+    socket.once("connect", () => finish(true))
+    socket.once("error", () => finish(false))
+  })
+}
+
+function isInfiniteSidecarName(name: string): boolean {
+  const base = name.trim().replace(/^"|"$/g, "").split(/[\\/]/).pop()?.toLowerCase() ?? ""
+  return base === "infinite-sidecar" || base === "infinite-sidecar.exe"
+}
+
+function listenerPidsWindows(): number[] {
+  try {
+    const out = execFileSync("netstat", ["-ano", "-p", "tcp"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 5_000,
+    })
+    const endpoint = new RegExp(`:${CONTROL_PORT}$`)
+    const pids: number[] = []
+    for (const line of out.split(/\r?\n/)) {
+      const cols = line.trim().split(/\s+/)
+      if (cols.length < 5 || cols[0].toUpperCase() !== "TCP") continue
+      if (!endpoint.test(cols[1])) continue
+      if (!/^(0\.0\.0\.0|\[::\]):0$/.test(cols[2])) continue
+      const pid = Number(cols[4])
+      if (Number.isInteger(pid) && pid > 0 && !pids.includes(pid)) pids.push(pid)
+    }
+    return pids
+  } catch {
+    return []
+  }
+}
+
+function listenerPidsUnix(): number[] {
+  try {
+    const out = execFileSync("lsof", ["-nP", `-iTCP:${CONTROL_PORT}`, "-sTCP:LISTEN", "-t"], {
+      encoding: "utf8",
+      timeout: 5_000,
+    })
+    return out
+      .split(/\s+/)
+      .map(Number)
+      .filter((pid) => Number.isInteger(pid) && pid > 0)
+  } catch {
+    return []
+  }
+}
+
+function processName(pid: number): string {
+  if (process.platform === "win32") {
+    try {
+      const out = execFileSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], {
+        encoding: "utf8",
+        windowsHide: true,
+        timeout: 5_000,
+      })
+      const row = out.split(/\r?\n/).find((line) => line.trim().startsWith('"'))
+      const match = row ? /^"([^"]+)"/.exec(row.trim()) : null
+      return match ? match[1] : ""
+    } catch {
+      return ""
+    }
+  }
+  try {
+    return execFileSync("ps", ["-p", String(pid), "-o", "comm="], { encoding: "utf8", timeout: 5_000 }).trim()
+  } catch {
+    return ""
+  }
+}
+
+function killProcess(pid: number): void {
+  if (process.platform === "win32") {
+    execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+      timeout: 5_000,
+    })
+  } else {
+    process.kill(pid, "SIGTERM")
+  }
+}
+
+async function retireConflictingSidecar(): Promise<void> {
+  if (!(await portListening(CONTROL_HOST, CONTROL_PORT))) return
+  const pids = process.platform === "win32" ? listenerPidsWindows() : listenerPidsUnix()
+  if (!pids.length) {
+    throw new Error(
+      `infinite: ${CONTROL_HOST}:${CONTROL_PORT} is already in use by another process; close it and restart OpenCode`,
+    )
+  }
+  const killed: number[] = []
+  for (const pid of pids) {
+    const name = processName(pid)
+    if (!isInfiniteSidecarName(name)) {
+      throw new Error(
+        `infinite: ${CONTROL_HOST}:${CONTROL_PORT} is held by ${name || "another process"} (pid ${pid}); close it and restart OpenCode`,
+      )
+    }
+    try {
+      killProcess(pid)
+      killed.push(pid)
+    } catch {
+      // the process may have exited between listing and killing
+    }
+  }
+  const deadline = Date.now() + 4_000
+  while (Date.now() < deadline) {
+    if (!(await portListening(CONTROL_HOST, CONTROL_PORT))) return
+    await sleep(150)
+  }
+  throw new Error(
+    `infinite: stale sidecar (pid ${killed.join(", ") || "?"}) did not release ${CONTROL_HOST}:${CONTROL_PORT}`,
+  )
 }
 
 function candidatePaths(): string[] {

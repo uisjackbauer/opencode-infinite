@@ -644,7 +644,13 @@ export default Plugin.define({
   id: "opencode.infinite",
   async setup(ctx) {
     const sidecar = new Sidecar()
-    await sidecar.start()
+    try {
+      await sidecar.start()
+    } catch (error) {
+      // Keep the plugin and its control-token RPC loaded; the watchdog retries ensure() and the
+      // GUI reports the sidecar offline with the real error until it answers.
+      console.warn("[infinite] sidecar start failed; will retry", error)
+    }
     // The desktop GUI half has no filesystem access, so it asks for the control token here rather
     // than reading `control.token` itself. Re-read per call so a restarted sidecar's new token
     // reaches the GUI without a reload.

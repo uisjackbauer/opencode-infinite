@@ -21,9 +21,10 @@ function configure(service, source) {
     tokenSource = source;
 }
 
-// The token arrives from the server plugin over RPC, once per window: the first request waits for
-// it and every later one reuses it. A failure clears the pending promise so the next poll retries
-// instead of replaying the same rejection.
+// The token arrives from the server plugin over RPC: the first request waits for it and later
+// requests reuse it. A failure clears the pending promise so the next poll retries instead of
+// replaying the same rejection; a 401/403 clears the cached token and refreshes it once, which
+// covers a restarted sidecar that published a new token file.
 async function controlToken() {
     if (token) return token;
     if (!pending) {
@@ -40,18 +41,7 @@ async function controlToken() {
     return pending;
 }
 
-async function request(route, init, timeoutMs) {
-    if (!http) throw new Error("infinite: api.configure(Http) must run before a request");
-    const req = {
-        url: `${CONTROL}${route}`,
-        method: init.method || "GET",
-        timeout: Math.max(1, Math.ceil((timeoutMs ?? 20_000) / 1000)),
-        headers: { ...(init.headers || {}), Authorization: `Bearer ${await controlToken()}` },
-    };
-    if (init.body !== undefined) req.body = init.body;
-    const res = await http.FetchAsync(req);
-    if (!res) return null;
-    if (res.error) throw new Error(res.error);
+function parseResponse(res) {
     // The host sets json to null when the body is not JSON, so fall back to text.
     if (res.json !== undefined && res.json !== null) return res.json;
     const text = typeof res.text === "string" ? res.text : "";
@@ -60,6 +50,29 @@ async function request(route, init, timeoutMs) {
         return JSON.parse(text);
     } catch {
         return { ok: !!res.ok, message: text };
+    }
+}
+
+async function request(route, init, timeoutMs) {
+    if (!http) throw new Error("infinite: api.configure(Http) must run before a request");
+    for (let attempt = 0; ; attempt += 1) {
+        const req = {
+            url: `${CONTROL}${route}`,
+            method: init.method || "GET",
+            timeout: Math.max(1, Math.ceil((timeoutMs ?? 20_000) / 1000)),
+            headers: { ...(init.headers || {}), Authorization: `Bearer ${await controlToken()}` },
+        };
+        if (init.body !== undefined) req.body = init.body;
+        const res = await http.FetchAsync(req);
+        if (!res) return null;
+        if (res.error) throw new Error(res.error);
+        const status = typeof res.status === "number" ? res.status : 0;
+        if ((status === 401 || status === 403) && attempt === 0) {
+            token = null;
+            pending = null;
+            continue;
+        }
+        return parseResponse(res);
     }
 }
 
