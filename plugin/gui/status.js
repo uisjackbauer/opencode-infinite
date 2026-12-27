@@ -169,7 +169,7 @@ function diagnosticsText(state, look) {
         lines.push(`mode: ${s.mode} (active route ${s.active || "NONE"})`);
         lines.push(`exit IP: ${s.ip || "(none yet)"}`);
         lines.push(`proxy: ${s.proxy || "(direct)"}`);
-        lines.push(`rotating: ${s.rotating ? "yes" : "no"}, recovering: ${s.recovering ? "yes" : "no"}`);
+        lines.push(`rotating: ${s.rotating ? "yes" : "no"}, recovering: ${s.recovering ? "yes" : "no"}, blocked: ${s.blocked ? "yes" : "no"}`);
         lines.push(`spent exits: ${s.burned}`);
         lines.push(`gate: ${s.gate}, control: ${s.control}`);
         if (s.message) lines.push(`message: ${s.message}`);

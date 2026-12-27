@@ -30,6 +30,7 @@ type Status = {
   rotating: boolean
   recovering: boolean
   burned: number
+  blocked?: boolean
   warp: boolean
   warp_direct: boolean
   tor: boolean
@@ -109,7 +110,8 @@ function label(status: Status | null): string {
   if (!status) return "infinite: sidecar down"
   const engine = status.active && status.active !== status.mode ? `/${status.mode.toLowerCase()}` : ""
   const busy = status.rotating ? " rotating" : status.recovering ? " changing IP" : ""
-  return `infinite ${status.mode}${engine} ${status.ip || "direct"}${busy}`
+  const exit = status.blocked ? "blocked" : status.ip || (status.active === "NONE" ? "direct" : "no exit")
+  return `infinite ${status.mode}${engine} ${exit}${busy}`
 }
 
 function statusText(s: Status): string {
@@ -118,7 +120,7 @@ function statusText(s: Status): string {
     `mode: ${s.mode} (active route ${s.active || "NONE"})`,
     `exit: ${s.ip || "(none yet)"}`,
     `proxy: ${s.proxy ?? "(direct)"}`,
-    `rotating: ${s.rotating ? "yes" : "no"} / recovering: ${s.recovering ? "yes" : "no"}`,
+    `rotating: ${s.rotating ? "yes" : "no"} / recovering: ${s.recovering ? "yes" : "no"} / blocked: ${s.blocked ? "yes" : "no"}`,
     `spent exits: ${s.burned}`,
     `auto-rotate: ${o.auto === false ? "off" : "on"} / attempts: ${o.attempts ?? 15}`,
     `rotate until it works: ${o.rotateForever ? "on" : "off"} / auto-resume goal: ${o.autoResumeGoal ? "on" : "off"}`,

@@ -71,25 +71,37 @@ function statusSummary(status, look) {
     const mode = status.mode || "NONE";
     const active = status.active && status.active !== mode ? ` / ${modeLabel(status.active)}` : "";
     const modeText = mode === "AUTO" ? `Auto / ${modeLabel(status.active || "WARP")}` : modeLabel(mode);
+    const direct = mode === "NONE" || status.active === "NONE";
+    const blocked = !!status.blocked;
+    // A saved route with a local proxy URL but no verified exit is not connected: the bug report
+    // showed "Auto / WARP" green while proxy 40000 was dead and no IP ever answered.
+    const routeDown = !direct && !status.ip;
     const dot = busy
         ? "status-warning"
-        : status.ip || (mode !== "NONE" && status.active !== "NONE")
-          ? "status-success"
-          : "text-faint";
+        : blocked
+          ? "status-danger"
+          : status.ip
+            ? "status-success"
+            : routeDown
+              ? "status-warning"
+              : "text-faint";
     if (look && look.verboseStatus) {
         const parts = [modeText + active];
         if (status.ip) parts.push(`IP ${status.ip}`);
+        if (blocked) parts.push("Blocked (fail-closed)");
         if (status.message) parts.push(status.message);
         else if (busy) parts.push(busyWord(status));
         return { dot, text: parts.join(" \u00b7 ") };
     }
     const state = busy
         ? busyWord(status)
-        : mode === "NONE" || status.active === "NONE"
-          ? "Direct"
-          : status.ip || status.proxy
-            ? "Connected"
-            : "Not connected";
+        : blocked
+          ? "Blocked"
+          : direct
+            ? "Direct"
+            : status.ip
+              ? "Connected"
+              : "Not connected";
     return { dot, text: `${modeText} \u00b7 ${state}` };
 }
 

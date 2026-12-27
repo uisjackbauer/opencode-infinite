@@ -13,13 +13,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-pub(super) fn warp_proxy() -> String {
-    let port = if st().lock().ok().is_some_and(|g| g.warp_tunnel) {
+fn warp_builtin_live(tracked: bool) -> bool {
+    tracked || super::local_listening(WARP_DIRECT_PORT)
+}
+
+/// The port WARP is actually using right now. After a restart the in-memory `warp_tunnel` flag is
+/// false even when the bundled wireproxy is still listening on 40001, so the listener is the
+/// tie-breaker instead of reporting the Cloudflare app's port 40000.
+pub(super) fn warp_live_port() -> u16 {
+    let tracked = st().lock().ok().is_some_and(|g| g.warp_tunnel);
+    if warp_builtin_live(tracked) {
         WARP_DIRECT_PORT
     } else {
         WARP_PORT
-    };
-    format!("http://127.0.0.1:{port}")
+    }
+}
+
+pub(super) fn warp_proxy() -> String {
+    format!("http://127.0.0.1:{}", warp_live_port())
 }
 
 fn warp_exe() -> String {
@@ -855,6 +866,58 @@ fn warp_engine() -> String {
     load_saved().warp_engine
 }
 
+/// Parses `warp-cli status`. The command exits 0 even for "Disconnected", so the status line
+/// itself is the only proof the Cloudflare app is up and carrying traffic.
+pub(crate) fn warp_status_connected(status: &str) -> bool {
+    status.lines().any(|line| {
+        let l = line.trim().to_ascii_lowercase();
+        l.strip_prefix("status update:")
+            .is_some_and(|v| v.trim() == "connected")
+            || l == "connected"
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WarpEngineChoice {
+    Client,
+    Builtin,
+}
+
+/// Picks the WARP engine without touching the system. "Automatic" uses a connected Cloudflare app,
+/// falls back to the bundled tunnel whenever one exists (a disconnected app listening on 40000 must
+/// not stall startup first), and keeps `warpStable`'s built-in preference after a failed app try.
+/// An explicit engine is never silently swapped for the other one.
+pub(crate) fn warp_engine_choice(
+    engine: &str,
+    prefer_client: bool,
+    client_failed: bool,
+    stable: bool,
+    builtin_available: bool,
+    status_ok: bool,
+    client_connected: bool,
+) -> WarpEngineChoice {
+    match engine {
+        "builtin" => WarpEngineChoice::Builtin,
+        "client" => WarpEngineChoice::Client,
+        _ => {
+            if prefer_client {
+                return WarpEngineChoice::Client;
+            }
+            if stable && client_failed && builtin_available {
+                return WarpEngineChoice::Builtin;
+            }
+            if status_ok && client_connected {
+                return WarpEngineChoice::Client;
+            }
+            if builtin_available {
+                WarpEngineChoice::Builtin
+            } else {
+                WarpEngineChoice::Client
+            }
+        }
+    }
+}
+
 /// The engine the person picked is the one used. "Built in" is always the bundled tunnel, even with
 /// the Cloudflare app installed and connected; only "Automatic" lets the app (or a rotation that
 /// asked for it) take over.
@@ -863,22 +926,36 @@ async fn should_warp_direct() -> bool {
     if engine == "builtin" {
         return true;
     }
-    if engine == "auto" {
-        let (prefer_client, client_down) = st()
-            .lock()
-            .map(|g| (g.prefer_warp_client, g.warp_client_failed))
-            .unwrap_or((false, false));
-        if prefer_client {
-            return false;
-        }
-        if warp_stable() && client_down && warp_tunnel_path().exists() {
-            return true;
-        }
-    }
-    if run_warp(&["status"]).await.0 {
+    if engine == "client" {
         return false;
     }
-    warp_tunnel_path().exists()
+    let (prefer_client, client_failed) = st()
+        .lock()
+        .map(|g| (g.prefer_warp_client, g.warp_client_failed))
+        .unwrap_or((false, false));
+    let builtin_available = warp_tunnel_path().exists();
+    if !prefer_client && (!warp_stable() || !client_failed || !builtin_available) {
+        let (status_ok, status) = run_warp(&["status"]).await;
+        warp_engine_choice(
+            &engine,
+            prefer_client,
+            client_failed,
+            warp_stable(),
+            builtin_available,
+            status_ok,
+            warp_status_connected(&status),
+        ) == WarpEngineChoice::Builtin
+    } else {
+        warp_engine_choice(
+            &engine,
+            prefer_client,
+            client_failed,
+            warp_stable(),
+            builtin_available,
+            false,
+            false,
+        ) == WarpEngineChoice::Builtin
+    }
 }
 
 /// Starts the bundled tunnel and waits for its first answer.
@@ -967,12 +1044,7 @@ async fn trace_warp_on(port: u16) -> Option<(String, Option<String>)> {
 }
 
 pub(super) async fn trace_warp() -> Option<(String, Option<String>)> {
-    let port = if st().lock().ok().is_some_and(|g| g.warp_tunnel) {
-        WARP_DIRECT_PORT
-    } else {
-        WARP_PORT
-    };
-    trace_warp_on(port).await
+    trace_warp_on(warp_live_port()).await
 }
 
 async fn wait_warp_proxy(cancel_at: Option<u64>) -> Option<(String, Option<String>)> {
@@ -1093,8 +1165,7 @@ async fn remember_client_mode() {
     let Some(mode) = client_mode_arg(&settings) else {
         return;
     };
-    // "Status update: Connected"; "Disconnected" has no capital C.
-    let connected = run_warp(&["status"]).await.1.contains("Connected");
+    let connected = warp_status_connected(&run_warp(&["status"]).await.1);
     if let Ok(mut g) = st().lock() {
         g.warp_client_prev = Some((mode.to_string(), connected));
     }
@@ -1298,10 +1369,58 @@ pub(super) async fn rotate_warp_cancellable(cancel_at: Option<u64>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::{
-        WARP_ENDPOINTS, build_wireproxy_conf, clean_log_line, client_mode_arg, endpoint_candidates,
-        handshake_unanswered, registration_blocked, registration_is_free, registration_refused,
-        warp_traced,
+        WARP_ENDPOINTS, WarpEngineChoice, build_wireproxy_conf, clean_log_line, client_mode_arg,
+        endpoint_candidates, handshake_unanswered, registration_blocked, registration_is_free,
+        registration_refused, warp_engine_choice, warp_status_connected, warp_traced,
     };
+
+    #[test]
+    fn warp_status_requires_a_real_connected_line() {
+        assert!(warp_status_connected("Status update: Connected\n"));
+        assert!(warp_status_connected("Connected"));
+        assert!(!warp_status_connected("Status update: Disconnected\nReason: Manual Disconnection\n"));
+        assert!(!warp_status_connected("Status update: Connecting\n"));
+        assert!(!warp_status_connected(""));
+    }
+
+    #[test]
+    fn automatic_warp_skips_a_disconnected_app_when_builtin_exists() {
+        use WarpEngineChoice::{Builtin, Client};
+        // The Cloudflare app answers TCP on 40000 while Disconnected; Auto must pick the bundled
+        // tunnel instead of waiting 30 s on a dead client proxy.
+        assert_eq!(
+            warp_engine_choice("auto", false, false, true, true, true, false),
+            Builtin
+        );
+        assert_eq!(
+            warp_engine_choice("auto", false, false, true, true, true, true),
+            Client
+        );
+        // No wireproxy in the build: the app is still worth trying.
+        assert_eq!(
+            warp_engine_choice("auto", false, false, true, false, true, false),
+            Client
+        );
+        // warpStable remembers a failed app and sticks to the bundled tunnel.
+        assert_eq!(
+            warp_engine_choice("auto", false, true, true, true, true, true),
+            Builtin
+        );
+        // A rotation hand-off still lets the app try.
+        assert_eq!(
+            warp_engine_choice("auto", true, false, false, true, true, false),
+            Client
+        );
+        // Explicit choices are never silently swapped.
+        assert_eq!(
+            warp_engine_choice("client", false, true, true, true, false, false),
+            Client
+        );
+        assert_eq!(
+            warp_engine_choice("builtin", true, false, true, false, true, true),
+            Builtin
+        );
+    }
 
     #[test]
     fn a_refused_registration_is_recognised_in_both_error_shapes() {

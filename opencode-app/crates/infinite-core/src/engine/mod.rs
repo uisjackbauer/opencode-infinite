@@ -144,6 +144,10 @@ pub(self) struct State {
     auto_note: String,
     /// The last status lines with when they were set, for the diagnostics copy.
     notes: std::collections::VecDeque<(f64, String)>,
+    notes_loaded: bool,
+    /// Auto tried every route and fail-closed is holding traffic. Cleared by a successful route
+    /// switch or any explicit action that leaves Auto's failure state.
+    auto_blocked: bool,
     known: HashMap<String, String>,
     resumed_at: HashMap<String, f64>,
     probing: HashSet<String>,
@@ -649,11 +653,93 @@ pub(crate) fn bump_egress_epoch() {
     write_egress_epoch(&path);
 }
 
+pub(super) fn set_auto_blocked(blocked: bool) {
+    if let Ok(mut g) = st().lock() {
+        g.auto_blocked = blocked;
+    }
+}
+
+/// True while Auto exhausted every route and fail-closed is holding traffic.
+pub fn auto_blocked() -> bool {
+    st().lock().map(|g| g.auto_blocked).unwrap_or(false)
+}
+
+/// The engine's latest status line, used by `/status` when the watch slot has nothing yet.
+pub fn status_note() -> String {
+    st().lock().map(|g| g.auto_note.clone()).unwrap_or_default()
+}
+
+/// A compact age label shared by the diagnostics note history and log file headers.
+pub(self) fn format_age(secs: f64) -> String {
+    let s = secs.max(0.0);
+    if s < 120.0 {
+        format!("{}s", s.round() as i64)
+    } else if s < 7200.0 {
+        format!("{}m", (s / 60.0).round() as i64)
+    } else {
+        format!("{}h", (s / 3600.0).round() as i64)
+    }
+}
+
+fn notes_file() -> PathBuf {
+    state_dir().join("recent-status.json")
+}
+
+/// Loads the status history saved by the previous run, once, so "Copy diagnostics" after a
+/// restart still shows why the last startup failed (in-memory `g.notes` alone started empty).
+fn ensure_notes_loaded(g: &mut State) {
+    if g.notes_loaded {
+        return;
+    }
+    g.notes_loaded = true;
+    if cfg!(test) || !g.notes.is_empty() {
+        return;
+    }
+    let Ok(raw) = std::fs::read_to_string(notes_file()) else {
+        return;
+    };
+    let Ok(items) = serde_json::from_str::<Vec<Value>>(&raw) else {
+        return;
+    };
+    for item in items {
+        let at = item["at"].as_f64().unwrap_or(0.0);
+        let text = item["text"].as_str().unwrap_or("");
+        if !text.is_empty() {
+            g.notes.push_back((at, text.to_string()));
+        }
+    }
+    while g.notes.len() > 20 {
+        g.notes.pop_front();
+    }
+}
+
+fn save_notes(g: &State) {
+    if cfg!(test) {
+        return;
+    }
+    let items: Vec<Value> = g
+        .notes
+        .iter()
+        .map(|(at, text)| serde_json::json!({ "at": at, "text": text }))
+        .collect();
+    let Ok(raw) = serde_json::to_string(&items) else {
+        return;
+    };
+    let path = notes_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, raw);
+}
+
 pub(self) fn remember_result(res: Value) -> Value {
     if is_stopped() {
         return res;
     }
     let mode = load_saved().mode;
+    if res["ok"].as_bool() == Some(true) {
+        set_auto_blocked(false);
+    }
     if res["ok"].as_bool() == Some(true)
         && let Some(ip) = res["ip"].as_str().filter(|s| !s.is_empty())
     {
@@ -920,6 +1006,7 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
     };
     let mut turning_off = false;
     let mut turning_auto_off = false;
+    let mut fail_closed_off = false;
     let mut effective_attempts = 15i64;
     try_update_saved(|s| {
         let next_auto = next["auto"].as_bool().unwrap_or(true);
@@ -937,6 +1024,7 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
             s.warp_stable = b;
         }
         if let Some(b) = next["failClosed"].as_bool() {
+            fail_closed_off = s.fail_closed && !b;
             s.fail_closed = b;
         }
         if let Some(b) = next["chainProxiesViaWarp"].as_bool() {
@@ -950,6 +1038,9 @@ pub async fn set_options(next: Value) -> Result<Value, String> {
             s.auto_resume_goal = b;
         }
     })?;
+    if fail_closed_off {
+        set_auto_blocked(false);
+    }
     if turning_off || turning_auto_off {
         cancel_rotation();
         crate::watch::reset_watch_state();
@@ -1052,8 +1143,24 @@ pub fn service_env() -> Result<Value, String> {
 /// Port of `prepareMode` (`infinite.ts:1033`) — never blocks local server startup.
 pub async fn prepare_mode() -> Result<Value, String> {
     let stop_gen = stop_generation();
-    let mode = load_saved().mode;
+    let saved = load_saved();
+    let mode = saved.mode.clone();
     ensure_proxy_gate_for_mode(&mode);
+    // Auto keeps its last route in `mode`. Resuming only that one used to leave Auto stuck on a
+    // dead WARP after a restart instead of falling through to the rest of AUTO_ORDER.
+    if saved.auto_route
+        && let Some(preferred) = AUTO_ORDER.iter().copied().find(|m| *m == mode)
+    {
+        let _ = auto_status(
+            format!("Auto: checking {}…", probe::mode_label(preferred)),
+            None,
+            None,
+        );
+        tokio::spawn(async move {
+            auto_at_startup(stop_gen, Some(preferred.to_string())).await;
+        });
+        return Ok(js::undefined());
+    }
     if mode == "TOR" {
         let _ = auto_status("starting Tor…".into(), None, None);
         tokio::spawn(async move {
@@ -1161,7 +1268,10 @@ pub async fn prepare_mode() -> Result<Value, String> {
         spawn_socks_bridge(SOCKS_HTTP, false);
     }
     let url = upstream_url();
-    if let Some(u) = url
+    // A listening port is not proof WARP carries traffic: the Cloudflare app can accept TCP on
+    // 40000 while disconnected. WARP always goes through connect_warp below.
+    if mode != "WARP"
+        && let Some(u) = url
         && reachable(&u).await
     {
         return Ok(js::undefined());
@@ -1170,28 +1280,24 @@ pub async fn prepare_mode() -> Result<Value, String> {
         // Auto that fell back to Direct last run looks for a route again, in the background.
         // auto_connect never calls prepare_mode, so this runs once per startup.
         if load_saved().auto_route {
+            let _ = auto_status("Auto: looking for a route…".into(), None, None);
             tokio::spawn(async move {
-                if stop_changed(stop_gen) || is_stopped() {
-                    return;
-                }
-                // Another action holding the network goes first; Auto does not run beside it.
-                let Some(epoch) = lock(Some("auto at startup".into()), None)
-                    .ok()
-                    .and_then(|v| v.as_f64())
-                else {
-                    return;
-                };
-                if !stop_changed(stop_gen) && !is_stopped() {
-                    let _ = auto_connect().await;
-                }
-                let _ = unlock_epoch(epoch);
+                auto_at_startup(stop_gen, None).await;
             });
         }
         return Ok(js::undefined());
     }
     if mode == "WARP" {
-        let Ok(epoch_val) = lock(Some("startup WARP connect".into()), None) else {
-            return Ok(js::undefined());
+        let epoch_val = match lock(Some("startup WARP connect".into()), None) {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = auto_status(
+                    "another action is changing the network; WARP will follow it".into(),
+                    None,
+                    None,
+                );
+                return Ok(js::undefined());
+            }
         };
         let Some(epoch) = epoch_val.as_f64() else {
             let _ = auto_status(
@@ -1757,6 +1863,7 @@ fn local_status(mode: &str) -> Value {
 /// * clicked twice quickly → the newest click wins, the stale one returns `superseded` instead of
 ///   opening a second tunnel on the port the new mode needs.
 pub async fn switch_mode(next: String) -> Result<Value, String> {
+    set_auto_blocked(false);
     switch_mode_inner(next, true).await
 }
 
@@ -1922,13 +2029,7 @@ pub async fn check_ip() -> Result<Value, String> {
     // Lantern above already restart only a core that is gone, and WARP was the one that did not —
     // it reconnected from here whenever the probe failed, which hands out a new address and breaks a
     // session that was counting on the old one, every 15 s if the upstream was flaky.
-    let warp_down = st()
-        .lock()
-        .map(|g| {
-            let port = if g.warp_tunnel { WARP_DIRECT_PORT } else { WARP_PORT };
-            !local_listening(port)
-        })
-        .unwrap_or(false);
+    let warp_down = !local_listening(warp::warp_live_port());
     // With the tunnel still up, a failed probe is retried before it is reported as "not
     // connected": roaming between access points or a laptop waking up drops one curl, and a red bar
     // sends the person to Fix connection for a tunnel that never went down.
@@ -2436,80 +2537,181 @@ pub const AUTO_ORDER: [&str; 3] = ["WARP", "PSIPHON", "LANTERN"];
 /// Remembers whether the person picked Auto. Every explicit mode pick turns it off.
 pub fn set_auto_route(on: bool) -> Result<Value, String> {
     update_saved(|s| s.auto_route = on);
+    if !on {
+        set_auto_blocked(false);
+    }
     Ok(js::undefined())
+}
+
+/// The order Auto tries routes: the saved route first when it is one of `AUTO_ORDER`, then the
+/// rest, each exactly once.
+pub(self) fn auto_route_plan(preferred: Option<&str>) -> Vec<&'static str> {
+    let mut plan: Vec<&'static str> = Vec::with_capacity(AUTO_ORDER.len());
+    if let Some(p) = preferred
+        && let Some(found) = AUTO_ORDER.iter().copied().find(|m| *m == p)
+    {
+        plan.push(found);
+    }
+    for mode in AUTO_ORDER {
+        if !plan.contains(&mode) {
+            plan.push(mode);
+        }
+    }
+    plan
+}
+
+fn auto_all_failed_value(fail_closed: bool, mode: &str) -> Value {
+    if fail_closed {
+        serde_json::json!({
+            "ok": false,
+            "limited": false,
+            "blocked": true,
+            "message": "Auto: no route connected. Fail-closed is on, so the connection stays blocked instead of going direct.",
+            "mode": mode,
+        })
+    } else {
+        serde_json::json!({
+            "ok": false,
+            "limited": false,
+            "blocked": false,
+            "message": "Auto: no route connected, so the connection is direct.",
+            "mode": "NONE",
+        })
+    }
+}
+
+/// Startup Auto check: takes the engine lock, or records why it skipped instead of failing silent.
+async fn auto_at_startup(stop_gen: u64, preferred: Option<String>) {
+    if stop_changed(stop_gen) || is_stopped() {
+        return;
+    }
+    let epoch_val = lock(Some("auto at startup".into()), None).unwrap_or(Value::Null);
+    let Some(epoch) = epoch_val.as_f64() else {
+        if !stop_changed(stop_gen) && !is_stopped() {
+            let _ = auto_status(
+                "Auto: another action is changing the network; startup search skipped".into(),
+                None,
+                None,
+            );
+        }
+        return;
+    };
+    if !stop_changed(stop_gen) && !is_stopped() {
+        let _ = auto_connect_preferring(preferred, Some(stop_gen)).await;
+    }
+    let _ = unlock_epoch(epoch);
 }
 
 /// "Auto": the first route of `AUTO_ORDER` that connects, and Direct when none does — unless
 /// fail-closed is on, in which case no route also means no egress at all.
 pub async fn auto_connect() -> Result<Value, String> {
+    auto_connect_preferring(None, None).await
+}
+
+async fn auto_connect_preferring(
+    preferred: Option<String>,
+    startup: Option<u64>,
+) -> Result<Value, String> {
     let stop_gen = stop_generation();
     let start = switch_ticket();
     let entry_mode = load_saved().mode;
-    for mode in AUTO_ORDER {
-        // A WARP that is still coming up often fails its first connect.
-        for _ in 0..if mode == "WARP" { 2 } else { 1 } {
-            // A None that cut in between two tries ends the search too: its ticket is older than the next try's.
-            if cut_after(start) {
-                return Ok(superseded());
-            }
-            if stop_changed(stop_gen) {
-                return Ok(stopped_value(load_saved().mode));
-            }
-            let mut v = switch_mode_inner(mode.into(), false).await?;
-            if stop_changed(stop_gen) {
-                return Ok(stopped_value(load_saved().mode));
-            }
-            // A newer click took over: that pick wins, Auto stops here.
-            if v["superseded"].as_bool() == Some(true) {
-                return Ok(v);
-            }
-            if v["ok"].as_bool() == Some(true) {
-                set_auto_route(true)?;
-                let said = v["message"].as_str().unwrap_or_default().to_string();
-                v["message"] = Value::String(format!("Auto: {} — {said}", probe::mode_label(mode)));
-                v["mode"] = Value::String(mode.into());
-                return Ok(v);
-            }
+    let plan = auto_route_plan(preferred.as_deref());
+    let cancelled = |cut: Option<u64>| {
+        cut.is_some_and(|g| stop_changed(g)) || stop_changed(stop_gen) || is_stopped()
+    };
+    set_auto_blocked(false);
+    for mode in plan {
+        if cancelled(startup) || cut_after(start) {
+            return Ok(superseded_or_stopped(startup, start, stop_gen));
+        }
+        let _ = auto_status(
+            format!("Auto: checking {}…", probe::mode_label(mode)),
+            None,
+            None,
+        );
+        // One attempt per route: connect_warp already walks endpoints and the app path already
+        // waits on 40000. Retrying a dead WARP doubled the delay before Psiphon or Lantern got a turn.
+        let v = match switch_mode_inner(mode.into(), false).await {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if cancelled(startup) {
+            return Ok(superseded_or_stopped(startup, start, stop_gen));
+        }
+        // A newer click took over: that pick wins, Auto stops here.
+        if v["superseded"].as_bool() == Some(true) {
+            return Ok(v);
+        }
+        if v["ok"].as_bool() == Some(true) {
+            set_auto_blocked(false);
+            set_auto_route(true)?;
+            let said = v["message"].as_str().unwrap_or_default().trim().to_string();
+            let label = probe::mode_label(mode);
+            let msg = if said.is_empty() {
+                format!("Auto: {label} active")
+            } else {
+                format!("Auto: {label} — {said}")
+            };
+            let _ = auto_status(msg.clone(), Some(true), None);
+            let mut out = v;
+            out["message"] = Value::String(msg);
+            out["mode"] = Value::String(mode.into());
+            return Ok(out);
         }
     }
-    if cut_after(start) {
-        return Ok(superseded());
-    }
-    if stop_changed(stop_gen) {
-        return Ok(stopped_value(load_saved().mode));
+    if cancelled(startup) || cut_after(start) {
+        return Ok(superseded_or_stopped(startup, start, stop_gen));
     }
     if load_saved().fail_closed {
-        // No route connected and fail-closed is on: put back the route the person had before Auto
-        // tried (it may still answer later), and never persist NONE — the gate goes direct only in
-        // NONE, so landing there would leak the real address.
-        if entry_mode != "NONE" {
-            let back = switch_mode_inner(entry_mode.clone(), false).await?;
-            if stop_changed(stop_gen) {
-                return Ok(stopped_value(load_saved().mode));
+        // No route connected and fail-closed is on: never persist NONE — the gate goes direct only
+        // in NONE — and do not reconnect the dead route again. Restore the saved route the person
+        // came in with when it was a real route; from NONE the last tried route stays saved. Either
+        // way the saved mode is non-NONE so the gate keeps refusing egress, while the result and
+        // `auto_blocked` say plainly that nothing is connected.
+        let restored = if entry_mode != "NONE" {
+            if load_saved().mode != entry_mode {
+                update_saved(|s| s.mode = entry_mode.clone());
             }
-            if back["superseded"].as_bool() == Some(true) {
-                return Ok(back);
-            }
-        }
+            entry_mode
+        } else {
+            load_saved().mode
+        };
+        drop_gate_tunnels();
+        bump_egress_epoch();
         set_auto_route(true)?;
-        return Ok(serde_json::json!({
-            "ok": false,
-            "limited": false,
-            "message": "Auto: no route connected. Fail-closed is on, so the connection stays blocked instead of going direct.",
-            "mode": load_saved().mode,
-        }));
+        set_auto_blocked(true);
+        let out = auto_all_failed_value(true, &restored);
+        if let Some(msg) = out["message"].as_str() {
+            let _ = auto_status(msg.to_string(), Some(true), None);
+        }
+        return Ok(out);
     }
+    set_auto_blocked(false);
     let mut v = switch_mode_inner("NONE".into(), false).await?;
-    if stop_changed(stop_gen) {
-        return Ok(stopped_value(load_saved().mode));
+    if cancelled(startup) {
+        return Ok(superseded_or_stopped(startup, start, stop_gen));
     }
     if v["superseded"].as_bool() == Some(true) {
         return Ok(v);
     }
     set_auto_route(true)?;
-    v["message"] = Value::String("Auto: no route connected, so the connection is direct.".into());
+    let msg = "Auto: no route connected, so the connection is direct.";
+    let _ = auto_status(msg.into(), Some(true), None);
+    v["message"] = Value::String(msg.into());
     v["mode"] = Value::String("NONE".into());
+    v["blocked"] = Value::Bool(false);
     Ok(v)
+}
+
+fn superseded_or_stopped(startup: Option<u64>, start: u64, stop_gen: u64) -> Value {
+    if cut_after(start) {
+        superseded()
+    } else if startup.is_some_and(|g| stop_changed(g)) || stop_changed(stop_gen) || is_stopped()
+    {
+        stopped_value(load_saved().mode)
+    } else {
+        superseded()
+    }
 }
 
 /// Auto only: the next route of `AUTO_ORDER`, after the one in use, that connects and whose address
@@ -2541,6 +2743,7 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
             if stop_changed(stop_gen) {
                 return Some(stopped_value(load_saved().mode));
             }
+            set_auto_blocked(false);
             return Some(remember_result(v));
         }
     }
@@ -2549,6 +2752,23 @@ pub(super) async fn auto_next(command: &[String]) -> Option<Value> {
     }
     if stop_changed(stop_gen) {
         return Some(stopped_value(load_saved().mode));
+    }
+    if load_saved().fail_closed {
+        // Keep the route the person was on saved (without a pointless reconnect), so the gate
+        // stays blocked instead of leaking direct, and make the blocked state visible.
+        if load_saved().mode != current {
+            update_saved(|s| s.mode = current.clone());
+            drop_gate_tunnels();
+            bump_egress_epoch();
+        }
+        set_auto_blocked(true);
+        let _ = auto_status(
+            "Auto: no route is working. Fail-closed keeps traffic blocked until a route answers."
+                .into(),
+            Some(true),
+            None,
+        );
+        return None;
     }
     let _ = switch_mode_inner(current, false).await;
     if stop_changed(stop_gen) {
@@ -2656,6 +2876,7 @@ fn auto_status_unchecked(
     time_str: Option<String>,
 ) -> Result<Value, String> {
     if let Ok(mut g) = st().lock() {
+        ensure_notes_loaded(&mut g);
         g.auto_note = if done == Some(true) {
             let suffix = time_str
                 .filter(|s| !s.is_empty())
@@ -2670,6 +2891,7 @@ fn auto_status_unchecked(
             if g.notes.len() > 20 {
                 g.notes.pop_front();
             }
+            save_notes(&g);
         }
     }
     Ok(js::undefined())
@@ -2677,29 +2899,40 @@ fn auto_status_unchecked(
 
 /// Recent status lines plus the tail of the WARP and Tor logs, as plain text for "Copy diagnostics".
 pub fn diagnostics_logs() -> Result<Value, String> {
-    fn tail(path: PathBuf) -> String {
-        let text = std::fs::read_to_string(path).unwrap_or_default();
+    fn tail(path: std::path::PathBuf) -> String {
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
         let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
         if lines.is_empty() {
             return "  (none)".into();
         }
-        lines[lines.len().saturating_sub(20)..]
-            .iter()
-            .map(|l| format!("  {l}"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-    let now = now_ms();
-    let notes = st()
-        .lock()
-        .map(|g| {
-            g.notes
+        // The log survives restarts; its age tells a fresh attempt apart from an old one whose
+        // last lines still read "Interface state was Down, requested Up, now Up".
+        let header = std::fs::metadata(&path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| format!("  (last write: {} ago)\n", format_age(d.as_secs_f64())))
+            .unwrap_or_default();
+        format!(
+            "{header}{}",
+            lines[lines.len().saturating_sub(20)..]
                 .iter()
-                .map(|(t, s)| format!("  {}s ago: {s}", ((now - t) / 1000.0).max(0.0).round()))
+                .map(|l| format!("  {l}"))
                 .collect::<Vec<_>>()
                 .join("\n")
-        })
-        .unwrap_or_default();
+        )
+    }
+    let now = now_ms();
+    let notes = if let Ok(mut g) = st().lock() {
+        ensure_notes_loaded(&mut g);
+        g.notes
+            .iter()
+            .map(|(t, s)| format!("  {} ago: {s}", format_age((now - t) / 1000.0)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        String::new()
+    };
     let notes = if notes.is_empty() { "  (none)".into() } else { notes };
     Ok(Value::String(format!(
         "recent status:\n{notes}\nWARP log:\n{}\nTor log:\n{}",
@@ -3460,5 +3693,43 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!first.is_empty());
         assert_ne!(first, second);
+    }
+
+    #[test]
+    fn auto_route_plan_tries_the_saved_route_first_once() {
+        assert_eq!(
+            super::auto_route_plan(Some("WARP")),
+            vec!["WARP", "PSIPHON", "LANTERN"]
+        );
+        assert_eq!(
+            super::auto_route_plan(Some("LANTERN")),
+            vec!["LANTERN", "WARP", "PSIPHON"]
+        );
+        assert_eq!(
+            super::auto_route_plan(Some("TOR")),
+            vec!["WARP", "PSIPHON", "LANTERN"]
+        );
+        assert_eq!(
+            super::auto_route_plan(None),
+            vec!["WARP", "PSIPHON", "LANTERN"]
+        );
+    }
+
+    #[test]
+    fn auto_all_failed_result_is_blocked_and_never_none_when_fail_closed() {
+        let blocked = super::auto_all_failed_value(true, "LANTERN");
+        assert_eq!(blocked["ok"], false);
+        assert_eq!(blocked["blocked"], true);
+        assert_eq!(blocked["mode"], "LANTERN");
+        let direct = super::auto_all_failed_value(false, "WARP");
+        assert_eq!(direct["blocked"], false);
+        assert_eq!(direct["mode"], "NONE");
+    }
+
+    #[test]
+    fn diagnostics_age_labels_stay_compact() {
+        assert_eq!(super::format_age(12.0), "12s");
+        assert_eq!(super::format_age(605.0), "10m");
+        assert_eq!(super::format_age(7205.0), "2h");
     }
 }

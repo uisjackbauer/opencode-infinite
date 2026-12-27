@@ -529,6 +529,18 @@ fn mode_of(value: Option<String>) -> Result<String, String> {
     }
 }
 
+/// Picks the message `/status` reports: the watch loop's live slot when it has text, otherwise the
+/// engine's latest status note so startup failures ("WARP failed", "Auto: ...") are visible before
+/// any rotation event fires.
+fn status_message(slot: Option<&eng::StatusEvent>, note: &str) -> String {
+    let live = slot.map(|e| e.message.trim()).unwrap_or("");
+    if live.is_empty() {
+        note.trim().to_string()
+    } else {
+        live.to_string()
+    }
+}
+
 async fn status(state: &State) -> Value {
     let options = eng::get_options().unwrap_or_else(|_| json!({}));
     let route = eng::get_mode()
@@ -551,6 +563,8 @@ async fn status(state: &State) -> Value {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let last = state.last.lock().ok().and_then(|g| g.clone());
+    let message = status_message(last.as_ref(), &eng::status_note());
+    let blocked = eng::auto_blocked();
     let burned = options["burned"].as_u64().unwrap_or(0);
     // NONE has no exit route to rotate, so a recovery flag still winding down from the left mode
     // must not be reported as active.
@@ -582,7 +596,8 @@ async fn status(state: &State) -> Value {
         "gate": "http://127.0.0.1:18120",
         "control": "http://127.0.0.1:18130",
         "options": options,
-        "message": last.as_ref().map(|e| e.message.clone()).unwrap_or_default(),
+        "message": message,
+        "blocked": blocked,
         "attempt": if busy { last.as_ref().and_then(|e| e.attempt) } else { None },
         "budget": if busy { last.as_ref().and_then(|e| e.budget) } else { None },
         "forever": last.as_ref().map(|e| e.forever).unwrap_or(false),
@@ -1172,5 +1187,21 @@ mod tests {
         eng::clear_stop();
         host::set_host_paths(host::HostPaths::default());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn status_message_falls_back_to_the_engine_note_when_the_slot_is_empty() {
+        let empty = eng::StatusEvent::default();
+        assert_eq!(status_message(None, "Auto: checking WARP…"), "Auto: checking WARP…");
+        assert_eq!(
+            status_message(Some(&empty), "connecting WARP…"),
+            "connecting WARP…"
+        );
+        let live = eng::StatusEvent {
+            message: "Testing 1/15…".into(),
+            ..Default::default()
+        };
+        assert_eq!(status_message(Some(&live), "older note"), "Testing 1/15…");
+        assert_eq!(status_message(None, "  "), "");
     }
 }

@@ -1701,7 +1701,7 @@ module.exports = plugin.defineWindow((ctx) => {
             return {
                 label,
                 icon: "globe",
-                tone: busy ? "warning" : sum.dot === "status-danger" ? "danger" : "success",
+                tone: sum.dot === "status-danger" ? "danger" : busy || sum.dot === "status-warning" ? "warning" : "success",
                 title: `OpenCode Infinite: ${sum.text}`,
             };
         },
