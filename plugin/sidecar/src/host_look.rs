@@ -13,6 +13,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LOOK_FILE_NAME: &str = "infinite-look.json";
 
+/// Accepts a POSIX absolute path, a Windows drive-absolute path (`C:\...` or `C:/...`), or a
+/// drive-absolute path with a current-directory qualifier stripped by the OS (`\pics\wall.gif`).
+/// `Path::is_absolute` only knows the host OS, so on Linux a valid Windows `bgPath` from the
+/// Rune host file would be rejected.
+fn is_absolute_anywhere(path: &Path) -> bool {
+    if path.is_absolute() {
+        return true;
+    }
+    let s = path.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return true;
+    }
+    s.starts_with('\\') || s.starts_with('/')
+}
+
 /// Fields `opencode-feature-infinite`'s `LookSettings` reads and writes. Plugin-only fields
 /// (fonts) are ignored on the way to the host.
 const HOST_KEYS: &[&str] = &[
@@ -197,7 +217,7 @@ fn coerce(key: &str, value: &Value) -> Result<Value, String> {
                 return Err("bgPath contains a NUL byte".into());
             }
             let path = Path::new(trimmed);
-            if !path.is_absolute() {
+            if !is_absolute_anywhere(path) {
                 return Err("bgPath must be an absolute path".into());
             }
             let ext = path
