@@ -1380,7 +1380,9 @@ async fn hunt_chain(
             break;
         }
         if forever && attempt > max {
-            super::forever_pause(cancel_at).await;
+            // Same capped backoff as rotate_until_answer: past the budget the hunt waits
+            // 2s, 4s, 8s … (cap 2 min) instead of re-probing a spent route every 2 seconds.
+            super::forever_pause_for_try(attempt - max - 1, limit_streak == 0, cancel_at).await;
         }
         if super::rotation_cancelled(cancel_at) {
             let _ = auto_status("auto-rotate stopped by user.".into(), Some(true), time_str);

@@ -1742,13 +1742,28 @@ pub(crate) fn touch_lock() {
     }
 }
 
-/// "Rotate until it works", past the normal attempt budget: a short fixed pause between tries so
-/// back-to-back WARP registrations and probe sessions do not run Cloudflare into 429s.
-pub(crate) const FOREVER_PAUSE: Duration = Duration::from_secs(2);
+/// "Rotate until it works", past the normal attempt budget: the pause between tries grows
+/// exponentially (2s, 4s, 8s … capped at 2 min) so a long run of spent exits cannot hammer WARP
+/// registrations or probe sessions into Cloudflare 429s a few seconds apart. The first pause
+/// keeps the historical 2s so a single retry after the budget still feels instant.
+pub(crate) const FOREVER_PAUSE_BASE: Duration = Duration::from_secs(2);
+pub(crate) const FOREVER_PAUSE_MAX: Duration = Duration::from_secs(120);
 
-/// Waits `FOREVER_PAUSE`, returning at once when Stop cancels the rotation.
-pub(crate) async fn forever_pause(cancel_at: u64) {
-    let _ = cancellable_sleep(FOREVER_PAUSE, Some(cancel_at)).await;
+/// Pause before forever-try number `over + 1` (0-based count of tries already past the budget):
+/// exponential from `FOREVER_PAUSE_BASE`, capped at `FOREVER_PAUSE_MAX`. A non-limit outcome
+/// ("failed": the exit could not even be tested) waits one extra step: retrying an untestable
+/// exit at the fastest cadence just re-probes the same breakage.
+pub(crate) fn forever_pause_for(over: i64, limited: bool) -> Duration {
+    let step = over.max(0) + i64::from(!limited);
+    FOREVER_PAUSE_BASE
+        .checked_mul(1u32.checked_shl(step.min(20) as u32).unwrap_or(u32::MAX))
+        .filter(|d| *d <= FOREVER_PAUSE_MAX)
+        .unwrap_or(FOREVER_PAUSE_MAX)
+}
+
+/// Waits the backoff pause for forever-try `over + 1`, returning at once when Stop cancels.
+pub(crate) async fn forever_pause_for_try(over: i64, limited: bool, cancel_at: u64) {
+    let _ = cancellable_sleep(forever_pause_for(over, limited), Some(cancel_at)).await;
 }
 
 fn switch_lock() -> &'static tokio::sync::Mutex<()> {
@@ -1786,6 +1801,9 @@ fn save_none() {
     update_saved(|s| {
         s.mode = "NONE".into();
         s.auto_route = false;
+        // NONE is an explicit stop: an unlimited-rotation opt-in must not survive it, or the
+        // next Auto pick resurrects the loop the person just cut. Re-enabling is a fresh opt-in.
+        s.rotate_forever = false;
     });
 }
 
@@ -2371,15 +2389,21 @@ pub(crate) async fn rotate_until_answer_from(
         let forever = load_saved().rotate_forever;
         let next_try = tries + 1;
         if forever && tries >= last_try {
-            let reason = if state == "limit" { "IP limited" } else { "IP failed" };
+            let limited = state == "limit";
+            let reason = if limited { "IP limited" } else { "IP failed" };
+            let pause = forever_pause_for(tries - last_try, limited);
             emit_rotate_progress(
                 tries,
                 budget,
                 forever,
-                format!("{reason}, waiting 2s before {}…", attempt_label(next_try, budget, forever)),
+                format!(
+                    "{reason}, waiting {}s before {}…",
+                    pause.as_secs(),
+                    attempt_label(next_try, budget, forever)
+                ),
                 net["ip"].as_str().map(ToOwned::to_owned),
             );
-            forever_pause(cancel_at).await;
+            forever_pause_for_try(tries - last_try, limited, cancel_at).await;
             if rotation_cancelled(cancel_at) {
                 continue;
             }
@@ -3633,8 +3657,24 @@ mod tests {
         super::cancel_rotation();
         let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
         let t = std::time::Instant::now();
-        rt.block_on(super::forever_pause(tok));
-        assert!(t.elapsed() < super::FOREVER_PAUSE);
+        rt.block_on(super::forever_pause_for_try(0, true, tok));
+        assert!(t.elapsed() < super::FOREVER_PAUSE_BASE);
+    }
+
+    #[test]
+    fn forever_backoff_grows_and_caps_instead_of_a_fixed_2s_cadence() {
+        use std::time::Duration;
+        // A real limit backs off 2s, 4s, 8s … and never hammers past the 2 min cap.
+        assert_eq!(super::forever_pause_for(0, true), Duration::from_secs(2));
+        assert_eq!(super::forever_pause_for(1, true), Duration::from_secs(4));
+        assert_eq!(super::forever_pause_for(2, true), Duration::from_secs(8));
+        assert_eq!(super::forever_pause_for(5, true), Duration::from_secs(64));
+        assert_eq!(super::forever_pause_for(6, true), Duration::from_secs(120));
+        assert_eq!(super::forever_pause_for(60, true), Duration::from_secs(120));
+        // An exit that could not be tested ("failed") starts one step slower.
+        assert_eq!(super::forever_pause_for(0, false), Duration::from_secs(4));
+        assert!(super::forever_pause_for(0, false) > super::forever_pause_for(0, true));
+        assert_eq!(super::forever_pause_for(-3, true), Duration::from_secs(2));
     }
 
     #[test]
